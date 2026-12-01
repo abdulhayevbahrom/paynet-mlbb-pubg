@@ -36,6 +36,8 @@ async function processEditQueue() {
 
       await delay(Math.max(0, nextEditAt - Date.now()));
       const text = job.text;
+      const onApplied = job.onApplied;
+      let applied = false;
       try {
         await bot.editMessageText(text, {
           chat_id: job.groupId,
@@ -43,15 +45,25 @@ async function processEditQueue() {
           parse_mode: "HTML",
         });
         nextEditAt = Date.now() + EDIT_SPACING_MS;
+        applied = true;
       } catch (error) {
         const retryMs = retryAfterMs(error);
         if (retryMs !== null) {
           nextEditAt = Date.now() + retryMs + 1000;
-          console.warn(`${job.game} Telegram rate limit: retry in ${Math.ceil((retryMs + 1000) / 1000)}s`);
           continue;
         }
-        if (!error.message?.includes("message is not modified")) {
+        if (error.message?.includes("message is not modified")) {
+          applied = true;
+        } else {
           console.error(`${job.game} Telegram update error:`, error.message);
+        }
+      }
+
+      if (applied) {
+        try {
+          await onApplied?.();
+        } catch (error) {
+          console.error(`${job.game} Telegram update save error:`, error);
         }
       }
 
@@ -77,14 +89,14 @@ export async function notifyOrder({ game, groupId, lines }) {
   }
 }
 
-export function updateOrderNotification({ game, groupId, messageId, lines }) {
+export function updateOrderNotification({ game, groupId, messageId, lines, onApplied }) {
   if (!groupId || !messageId) return;
   const key = `${groupId}:${messageId}`;
   const text = lines.join("\n");
   if (pendingEdits.has(key)) {
-    pendingEdits.get(key).text = text;
+    Object.assign(pendingEdits.get(key), { text, onApplied });
   } else {
-    pendingEdits.set(key, { game, groupId, messageId, text });
+    pendingEdits.set(key, { game, groupId, messageId, text, onApplied });
     editQueue.push(key);
   }
   void processEditQueue();

@@ -181,23 +181,30 @@ export function refreshOrderNotification(order, game) {
       quantity: latest.quantity,
       order: latest,
     });
+    const text = lines.join("\n");
 
     if (!latest.telegramMessageId) {
       const message = await notifyOrder({ game: game.key, groupId: game.groupId, lines });
       if (message?.message_id) {
         await Order.updateOne(
           { _id: latest._id, telegramMessageId: { $exists: false } },
-          { $set: { telegramMessageId: message.message_id } },
+          { $set: { telegramMessageId: message.message_id, telegramMessageText: text } },
         );
       }
       return;
     }
+
+    if (latest.telegramMessageText === text) return;
 
     await updateOrderNotification({
       game: game.key,
       groupId: game.groupId,
       messageId: latest.telegramMessageId,
       lines,
+      onApplied: () => Order.updateOne(
+        { _id: latest._id, telegramMessageId: latest.telegramMessageId },
+        { $set: { telegramMessageText: text } },
+      ),
     });
   });
   notificationLocks.set(key, current);

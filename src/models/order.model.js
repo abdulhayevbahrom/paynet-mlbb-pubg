@@ -66,6 +66,9 @@ const orderSchema = new mongoose.Schema(
     telegramMessageId: {
       type: Number,
     },
+    telegramMessageText: {
+      type: String,
+    },
     fields: {
       type: mongoose.Schema.Types.Mixed,
       required: true,
