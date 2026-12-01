@@ -10,6 +10,7 @@ import {
 import { findOrderByNumber } from "../services/order.service.js";
 import { getGwBalance, getGwProducts } from "../services/gw.service.js";
 import { getPubgOffers, getFazerBalance } from "../services/fazercards.service.js";
+import { isRateLimit } from "../utils/rateLimit.js";
 
 const adminState = new Map();
 const GW_PICKER_PAGE_SIZE = 8;
@@ -292,7 +293,7 @@ async function handleStateMessage(msg, text) {
       );
     } catch (error) {
       adminState.delete(chatId);
-      console.error("Create package error:", error);
+      if (!isRateLimit(error)) console.error("Create package error:", error);
 
       if (error.code === 11000) {
         return bot.sendMessage(chatId, "Bu API paketi allaqachon yaratilgan.", mainMenu());
@@ -385,7 +386,7 @@ export function initAdminBot() {
         const game = text.includes("MLBB") ? "mlbb" : "pubg";
         return await sendGwCatalog(chatId, game);
       } catch (error) {
-        console.error("GW catalog error:", error);
+        if (!isRateLimit(error)) console.error("GW catalog error:", error);
         return bot.sendMessage(chatId, "Xatolik");
       }
     }
@@ -471,7 +472,7 @@ export function initAdminBot() {
         );
       } catch (error) {
         adminState.delete(chatId);
-        console.error("Save GW package error:", error);
+        if (!isRateLimit(error)) console.error("Save GW package error:", error);
         await bot.answerCallbackQuery(query.id, { text: "Xatolik", show_alert: true });
 
         if (error.code === 11000) {

@@ -14,7 +14,8 @@ import {
   verifyGwAccount,
   GwApiError,
 } from "../../services/gw.service.js";
-import { createPubgOrder, getPubgOrder, validatePubgId } from "../../services/fazercards.service.js";
+import { createPubgOrder, fazerCardsRateLimitUntil, getPubgOrder, validatePubgId } from "../../services/fazercards.service.js";
+import { isRateLimit, rateLimitDelay } from "../../utils/rateLimit.js";
 import {
   internalPaynetError,
   paynetError,
@@ -26,8 +27,31 @@ import {
 } from "../../utils/time.js";
 
 const gwOrderTrackers = new Map();
+const statusQueue = [];
 const GW_POLL_INTERVAL_MS = 30000;
 const GW_POLL_MAX_ATTEMPTS = 120;
+const STATUS_REQUEST_SPACING_MS = 12000;
+let statusTimer;
+let statusPolling = false;
+let nextStatusRequestAt = 0;
+let backgroundRateLimitUntil = 0;
+
+function registerBackgroundRateLimit(error) {
+  backgroundRateLimitUntil = Math.max(backgroundRateLimitUntil, Date.now() + rateLimitDelay(error) + 1000);
+}
+
+export function deferOrderStatusAfterRateLimit(order, game, error) {
+  registerBackgroundRateLimit(error);
+  trackGwOrder(order._id, game, 0, true);
+}
+
+export function ensureOrderStatusTracked(order, game) {
+  trackGwOrder(order._id, game, 0, true);
+}
+
+export function isOrderStatusRateLimited() {
+  return Date.now() < Math.max(backgroundRateLimitUntil, fazerCardsRateLimitUntil());
+}
 
 function providerTransactionId(order) {
   const providerTrnId = Number(order.providerTrnId);
@@ -210,32 +234,81 @@ export async function applyGwResponse(order, response) {
   return order;
 }
 
-function trackGwOrder(orderId, game, attempt = 0) {
-  const trackerKey = String(orderId);
-  if (gwOrderTrackers.has(trackerKey) || attempt >= GW_POLL_MAX_ATTEMPTS) return;
+function scheduleStatusWorker() {
+  while (statusQueue.length && !gwOrderTrackers.has(statusQueue[0])) statusQueue.shift();
+  if (statusPolling || !statusQueue.length) return;
+  if (statusTimer) clearTimeout(statusTimer);
+  const job = gwOrderTrackers.get(statusQueue[0]);
+  const runAt = Math.max(job.notBefore, nextStatusRequestAt, backgroundRateLimitUntil, fazerCardsRateLimitUntil());
+  statusTimer = setTimeout(processNextStatus, Math.max(0, runAt - Date.now()));
+  statusTimer.unref?.();
+}
 
-  const timer = setTimeout(async () => {
-    gwOrderTrackers.delete(trackerKey);
+async function processNextStatus() {
+  statusTimer = undefined;
+  const trackerKey = statusQueue.shift();
+  const job = gwOrderTrackers.get(trackerKey);
+  if (!job) return scheduleStatusWorker();
+  const readyAt = Math.max(job.notBefore, nextStatusRequestAt, backgroundRateLimitUntil, fazerCardsRateLimitUntil());
+  if (Date.now() < readyAt) {
+    statusQueue.unshift(trackerKey);
+    return scheduleStatusWorker();
+  }
 
-    try {
-      const order = await Order.findById(orderId);
-      if (!order || order.status !== "pending" || !order.gwOrderId) return;
-
-      const gwResponse = await (game.key === "pubg" && /^ord-\d+$/.test(order.gwOrderId) ? getPubgOrder(order.gwOrderId) : getGwOrder(order.gwOrderId));
-      await applyGwResponse(order, gwResponse);
-      await refreshOrderNotification(order, game);
-
+  statusPolling = true;
+  job.inFlight = true;
+  nextStatusRequestAt = Date.now() + STATUS_REQUEST_SPACING_MS;
+  let retry = false;
+  try {
+    const order = await Order.findById(job.orderId);
+    if (order?.status === "pending" && order.gwOrderId) {
+      const response = await (job.game.key === "pubg" && /^ord-\d+$/.test(order.gwOrderId) ? getPubgOrder(order.gwOrderId) : getGwOrder(order.gwOrderId));
+      await applyGwResponse(order, response);
+      await refreshOrderNotification(order, job.game);
       if (order.status === "pending") {
-        trackGwOrder(orderId, game, attempt + 1);
+        job.attempt += 1;
+        retry = true;
       }
-    } catch (error) {
-      console.error(`GW ${game.key} background status error:`, error.message);
-      trackGwOrder(orderId, game, attempt + 1);
     }
-  }, GW_POLL_INTERVAL_MS);
+  } catch (error) {
+    if (isRateLimit(error)) {
+      registerBackgroundRateLimit(error);
+    } else {
+      console.error(`GW ${job.game.key} background status error:`, error.message);
+      job.attempt += 1;
+    }
+    retry = true;
+  } finally {
+    statusPolling = false;
+    job.inFlight = false;
+    if (retry && job.attempt < GW_POLL_MAX_ATTEMPTS) {
+      job.notBefore = Date.now() + GW_POLL_INTERVAL_MS;
+      statusQueue.push(trackerKey);
+    } else {
+      gwOrderTrackers.delete(trackerKey);
+    }
+    scheduleStatusWorker();
+  }
+}
 
-  timer.unref?.();
-  gwOrderTrackers.set(trackerKey, timer);
+function trackGwOrder(orderId, game, attempt = 0, urgent = false) {
+  const trackerKey = String(orderId);
+  const existing = gwOrderTrackers.get(trackerKey);
+  if (existing) {
+    if (urgent && !existing.inFlight) {
+      existing.notBefore = Date.now();
+      const index = statusQueue.indexOf(trackerKey);
+      if (index >= 0) statusQueue.splice(index, 1);
+      statusQueue.unshift(trackerKey);
+      scheduleStatusWorker();
+    }
+    return;
+  }
+  if (attempt >= GW_POLL_MAX_ATTEMPTS) return;
+  gwOrderTrackers.set(trackerKey, { orderId, game, attempt, notBefore: Date.now() + (urgent ? 0 : GW_POLL_INTERVAL_MS), inFlight: false });
+  if (urgent) statusQueue.unshift(trackerKey);
+  else statusQueue.push(trackerKey);
+  if (!statusTimer) scheduleStatusWorker();
 }
 
 export async function resumeRecentPubgNotifications() {
@@ -346,7 +419,7 @@ export function createGamePaynetController(game) {
           }),
         );
       } catch (error) {
-        console.error(`Paynet ${game.key} GetInformation error:`, error);
+        if (!isRateLimit(error)) console.error(`Paynet ${game.key} GetInformation error:`, error);
         return res.json(internalPaynetError(id));
       }
     },
@@ -439,14 +512,14 @@ export function createGamePaynetController(game) {
         } catch (error) {
           // A timeout/network failure is ambiguous: GW may already have accepted
           // the idempotent trxid. Keep it pending so the same Paynet request can retry.
-          const definitiveFailure = Boolean(error.status);
+          const definitiveFailure = Boolean(error.status) && !isRateLimit(error);
           order.status = definitiveFailure ? "failed" : "pending";
           order.gwStatus = definitiveFailure ? "cancelled" : "processing";
           order.gwError = error.message;
           order.gwResponse = error.response;
           await order.save();
 
-          console.error(`GW ${game.key} create order error:`, error);
+          if (!isRateLimit(error)) console.error(`GW ${game.key} create order error:`, error);
           return res.json(paynetError(id, gwPaynetError(error)));
         }
 
@@ -509,13 +582,19 @@ export function createGamePaynetController(game) {
           return res.json(paynetError(id, paynetErrors.transactionNotFound));
         }
 
-        if (order.status === "pending" && order.gwOrderId) {
+        if (order.status === "pending" && order.gwOrderId && game.key === "pubg") {
+          ensureOrderStatusTracked(order, game);
+        } else if (order.status === "pending" && order.gwOrderId && !isOrderStatusRateLimited()) {
           try {
             const gwResponse = await (game.key === "pubg" && /^ord-\d+$/.test(order.gwOrderId) ? getPubgOrder(order.gwOrderId) : getGwOrder(order.gwOrderId));
             await applyGwResponse(order, gwResponse);
             await refreshOrderNotification(order, game);
           } catch (error) {
-            console.error(`GW ${game.key} status error:`, error);
+            if (isRateLimit(error)) {
+              deferOrderStatusAfterRateLimit(order, game, error);
+            } else {
+              console.error(`GW ${game.key} status error:`, error);
+            }
 
             if (error instanceof GwApiError && error.status === 404) {
               order.status = "failed";

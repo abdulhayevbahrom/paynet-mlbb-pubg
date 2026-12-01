@@ -3,8 +3,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { env } from "../../config/env.js";
 import { games } from "../../config/products.js";
 import Order from "../../models/order.model.js";
-import { getPubgOrder } from "../../services/fazercards.service.js";
-import { applyGwResponse, refreshOrderNotification } from "./gamePaynet.controller.js";
+import { ensureOrderStatusTracked } from "./gamePaynet.controller.js";
 
 const router = express.Router();
 
@@ -36,9 +35,8 @@ router.post("/", express.raw({ type: "application/json", limit: "64kb" }), async
   try {
     const order = await Order.findOne({ game: "pubg", provider: "paynet", gwOrderId: orderId });
     if (!order) return res.sendStatus(200);
-    const current = await getPubgOrder(orderId);
-    await applyGwResponse(order, current);
-    await refreshOrderNotification(order, games.pubg);
+    if (order.status !== "pending") return res.sendStatus(200);
+    ensureOrderStatusTracked(order, games.pubg);
     return res.sendStatus(200);
   } catch (error) {
     console.error("FazerCards webhook processing error:", error);

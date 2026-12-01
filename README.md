@@ -94,9 +94,11 @@ xato berilmaydi: mavjud paketning GW bog'lanishi va sotuv narxi yangilanadi.
 3. GW javobi (`processing`, `completed`, `cancelled`) lokal orderga saqlanadi.
 4. `CheckTransaction` paytida `processing` order `GET /orders/:orderId` orqali yangilanadi.
 
-`processing` orderlar server tomonidan har 5 soniyada avtomatik tekshiriladi.
-Order `completed` yoki `cancelled` bo'lganda dastlabki Telegram xabari yangi status
-bilan tahrirlanadi. Avtomatik kuzatuv 10 daqiqagacha davom etadi.
+`processing` orderlar server tomonidan navbat bilan tekshiriladi. Har bir buyurtma
+kamida 30 soniyadan keyin qayta tekshiriladi; status API so‘rovlari orasida kamida
+12 soniya bo‘ladi. Provayder 429 qaytarsa, uning `Retry-After` sarlavhasi yoki
+xabaridagi kutish muddati qo‘llanadi. Order `completed` yoki `cancelled` bo‘lganda
+dastlabki Telegram xabari yangi status bilan tahrirlanadi.
 
 PUBG uchun `userId` sifatida `player_id`, MLBB uchun `userId` va `zoneId`
 yuboriladi. GW API xatolari lokal orderdagi `gwError` va `gwResponse` maydonlarida
@@ -203,7 +205,9 @@ qilmaydi. FazerCards top-up buyurtmasi `Idempotency-Key` bilan yuboriladi; holat
 FazerCards panelida Settings → Webhook bo‘limiga serverning ommaviy
 `https://SIZNING-DOMEN/api/fazercards/webhook` manzilini kiriting. Panelda
 yaratilgan secret’ni server `.env` fayliga `FAZERCARDS_WEBHOOK_SECRET` sifatida
-qo‘ying va servisni qayta ishga tushiring. Endpoint HMAC imzoni tekshiradi,
-so‘ng orderning joriy holatini FazerCards API’dan olib, bazani va Telegram
-xabarini yangilaydi. Webhook ishlamasa, pending orderlar 30 soniyada bir
-1 soatgacha tekshiriladi va servis qayta ishga tushganda davom etadi.
+qo‘ying va servisni qayta ishga tushiring. Endpoint HMAC imzoni tekshiradi va
+buyurtmani status tekshirish navbatining boshiga qo‘yadi. Bitta ishchi FazerCards
+API’dan statusni olib, bazani va Telegram xabarini yangilaydi. `pending` orderlar
+ham shu navbat orqali kuzatiladi; servis qayta ishga tushganda navbat bazadan
+tiklanadi. 429 javobi logga xato sifatida yozilmaydi va belgilangan muddatgacha
+yangi so‘rov yuborilmaydi.

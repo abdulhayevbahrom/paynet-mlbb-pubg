@@ -18,12 +18,13 @@ const client = axios.create({
 });
 
 export class GwApiError extends Error {
-  constructor(message, { status, code, response } = {}) {
+  constructor(message, { status, code, response, retryAfter } = {}) {
     super(message);
     this.name = "GwApiError";
     this.status = status;
     this.code = code;
     this.response = response;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -39,6 +40,7 @@ async function request(config) {
         status: error.response?.status,
         code: data?.code,
         response: data,
+        retryAfter: error.response?.headers?.get?.("retry-after") ?? error.response?.headers?.["retry-after"],
       },
     );
   }

@@ -1,5 +1,19 @@
 import axios from "axios";
 import { env } from "../config/env.js";
+import { isRateLimit, rateLimitDelay } from "../utils/rateLimit.js";
+
+let rateLimitUntil = 0;
+let validationCategory;
+let validationCategoryExpiresAt = 0;
+let validationCategoryRequest;
+
+export function isFazerCardsRateLimited() {
+  return Date.now() < rateLimitUntil;
+}
+
+export function fazerCardsRateLimitUntil() {
+  return rateLimitUntil;
+}
 
 const client = axios.create({
   baseURL: env.fazercards.baseUrl,
@@ -9,6 +23,12 @@ const client = axios.create({
 
 async function request(config) {
   if (!env.fazercards.apiKey) throw new Error("FAZERCARDS_API_KEY sozlanmagan");
+  if (isFazerCardsRateLimited()) {
+    const error = new Error("FazerCards request limitida kutish davom etmoqda");
+    error.status = 429;
+    error.retryAfterMs = rateLimitUntil - Date.now();
+    throw error;
+  }
   try {
     const { data } = await client.request(config);
     if (data?.ok === false) throw new Error(data.error || "FazerCards xatosi");
@@ -19,6 +39,11 @@ async function request(config) {
       const wrapped = new Error(detail?.error || error.message);
       wrapped.status = error.response.status;
       wrapped.code = detail?.code;
+      wrapped.retryAfter = error.response.headers?.get?.("retry-after") ?? error.response.headers?.["retry-after"];
+      if (isRateLimit(wrapped)) {
+        wrapped.retryAfterMs = rateLimitDelay(wrapped);
+        rateLimitUntil = Math.max(rateLimitUntil, Date.now() + wrapped.retryAfterMs + 1000);
+      }
       throw wrapped;
     }
     throw error;
@@ -47,10 +72,20 @@ export async function getPubgOffers() {
 }
 
 export async function validatePubgId(playerId) {
-  const { items = [] } = await request({ method: "GET", url: "/topups/validate-id" });
-  const category = items.find((item) => /pubg mobile/i.test(item.name));
-  if (!category) throw new Error("PUBG ID tekshirish mavjud emas");
-  return request({ method: "POST", url: "/topups/validate-id", data: { category_id: category.category_id, fields: { player_id: playerId } } });
+  if (!validationCategory || Date.now() >= validationCategoryExpiresAt) {
+    if (!validationCategoryRequest) {
+      validationCategoryRequest = request({ method: "GET", url: "/topups/validate-id" })
+        .then(({ items = [] }) => {
+          const category = items.find((item) => /pubg mobile/i.test(item.name));
+          if (!category) throw new Error("PUBG ID tekshirish mavjud emas");
+          validationCategory = category.category_id;
+          validationCategoryExpiresAt = Date.now() + 60 * 60 * 1000;
+        })
+        .finally(() => { validationCategoryRequest = null; });
+    }
+    await validationCategoryRequest;
+  }
+  return request({ method: "POST", url: "/topups/validate-id", data: { category_id: validationCategory, fields: { player_id: playerId } } });
 }
 
 export function createPubgOrder({ productId, playerId, transactionId }) {
